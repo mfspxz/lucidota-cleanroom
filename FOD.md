@@ -17,7 +17,7 @@
 ## End of work
 
 1. Reconcile the log and receipt. The normal job path removes only its own scratch output after writing the receipt, and verifies its removal.
-2. A forced process kill or VM loss can interrupt cleanup. The next managed job stops if any output remains. Use `bin/lab-job recover` to preview and `bin/lab-job recover --apply` to remove only recognized abandoned job directories. Unknown directories are never auto-deleted. A terminal result missing its receipt stays unknown.
+2. A forced process kill or VM loss can interrupt cleanup. An independent waiting process holds the same job lock until the child exits, preventing recovery from racing a live child if the job controller dies. The next managed job stops if any output remains. Use `bin/lab-job recover` to preview and `bin/lab-job recover --apply` to remove only recognized abandoned job directories. Unknown directories are never auto-deleted. A terminal result missing its receipt stays unknown.
 3. Close Git work with `bin/lab-git close NAME`. It refuses staged, unstaged, ignored or untracked material. Commit the intended diff or move valuable untracked work into an explicitly approved destination; then retry. The clean worktree is removed without force, and its final commit stays on its named branch.
 4. Check both status commands and confirm the root has no unaccounted generated material. Logs, receipts, Git objects, signed artifacts, vendor and toolchain are intentional inventory, not disposable trash. They are not pruned automatically.
 

@@ -51,7 +51,7 @@ def recover(apply):
    a['output_cleanup']='recovery pending';a['recovered_at']=utc(); save(q,a)
    cleanup(J/i);a['output_cleanup']='removed';save(q,a)
  return int(bool(old or (entries and not apply)))
-def cargo(project,op,args,worktree=None,smoke=False):
+def cargo(project,op,args,worktree=None,smoke=False,lock_fd=None):
  dirty,unknown=report()
  if dirty or unknown:return recover(False) or 2
  if shutil.disk_usage(ROOT).free < RESERVE:raise SystemExit('less than 2 GiB free; job not started')
@@ -97,7 +97,10 @@ def cargo(project,op,args,worktree=None,smoke=False):
    receipt['input']=json.loads(seal.stdout)
    save(q,receipt)
    cmd=[str(ROOT/'bin/project-cargo'),project,op,*args]
-  p=subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
+  # The waiting supervisor inherits the same lock description. A killed
+  # receipt writer must not make live child output look abandoned.
+  supervisor=['/usr/bin/bash','-c','"$@"; rc=$?; exit "$rc"','lab-job-supervisor',*cmd]
+  p=subprocess.Popen(supervisor,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True,pass_fds=(lock_fd,))
   with selectors.DefaultSelector() as reader:
    reader.register(p.stdout,selectors.EVENT_READ)
    while True:
@@ -150,7 +153,7 @@ def main():
   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
   except BlockingIOError:raise SystemExit('lab job active; no second job or recovery permitted')
   if a.mode in ('status','recover'):return recover(getattr(a,'apply',False))
-  if a.mode=='smoke':return cargo('setup-smoke-fixture','test',[],smoke=True)
+  if a.mode=='smoke':return cargo('setup-smoke-fixture','test',[],smoke=True,lock_fd=lock.fileno())
   args=sys.argv[4:]  # argparse removes a leading -- from REMAINDER; preserve Cargo's test separator.
   vet(a.op,args)
   if a.mode=='git-run':
@@ -159,6 +162,6 @@ def main():
    gate=ROOT/'bin/lab-git'
    commit=subprocess.check_output([gate,'verify',tag],text=True).strip()
    os.chdir(ROOT/'git-worktrees'/tag)
-   return cargo('git:'+tag,a.op,args,commit)
-  return cargo(a.project,a.op,args)
+   return cargo('git:'+tag,a.op,args,commit,lock_fd=lock.fileno())
+  return cargo(a.project,a.op,args,lock_fd=lock.fileno())
 if __name__=='__main__':raise SystemExit(main())
