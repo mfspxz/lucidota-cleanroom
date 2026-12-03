@@ -129,7 +129,7 @@ def relate_call(db,cypher,params=None,read_only=False):
  cmd=[REL,'-d',db,'--mode','jsonl']
  if read_only:cmd+=['--read-only']
  if params:cmd+=['--fetch-params',f'rows={params}']
- x=process(cmd+[cypher]); 
+ x=process(cmd+[cypher]);
  if x.returncode:raise SystemExit(x.stderr[:2600])
  return [json.loads(l) for l in x.stdout.splitlines() if l.strip()]
 def graph(git=None):
