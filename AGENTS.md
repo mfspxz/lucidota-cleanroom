@@ -36,3 +36,26 @@ and verify the job area is empty at close. Do not force-close a dirty worktree
 or remove unknown files. Recover a hard-interrupted job only after it is
 identified by its ownership record. Leave Git branches, evidence, and pinned
 inputs intact.
+
+## Live job checklist
+
+Use the checklist in [WORK-ORDER.md](WORK-ORDER.md) for every job, including
+builds, audits, research, maintenance, failures, and interrupted runs.
+
+- **Open:** Read [OPEN-ITEMS.md](OPEN-ITEMS.md) and the previous relevant
+  closeout. Start one checklist for the pinned job before acting. Give each
+  item an ID, a specific outcome, and the check that would establish it.
+- **Maintain:** Add newly found tasks, gaps and missing evidence as soon as
+  they are identified. Refresh after each meaningful check, at each handoff,
+  and before pausing or exiting. Mark what happened, not what was intended.
+  A discovery does not expand the current authorization.
+- **Reconcile:** At closeout, account for every item. Check off only verified
+  outcomes; attach a receipt or location. Mark unfinished items OPEN, BLOCKED,
+  or DEFERRED, with the reason, exact next action and owner if known. Record why
+  any item is N/A. An interrupted or unverified result stays unknown.
+- **Carry forward:** Put open items that matter to a later job into the
+  project record or OPEN-ITEMS.md without deleting their prior record. On a
+  read-only project, put the checklist and carry-forward in the approved
+  evidence location. When an LLM participates, tell it which checklist it owns
+  or updates and who verifies closure. Do not close a job with an unreconciled
+  checklist, or call incomplete work complete.
