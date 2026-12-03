@@ -129,13 +129,14 @@ def main():
   except BlockingIOError:raise SystemExit('lab job active; no second job or recovery permitted')
   if a.mode in ('status','recover'):return recover(getattr(a,'apply',False))
   if a.mode=='smoke':return cargo('setup-smoke-fixture','test',[],smoke=True)
-  vet(a.op,a.args)
+  args=sys.argv[4:]  # argparse removes a leading -- from REMAINDER; preserve Cargo's test separator.
+  vet(a.op,args)
   if a.mode=='git-run':
    tag=a.project
    if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,48}',tag):raise SystemExit('invalid worktree name')
    gate=ROOT/'bin/lab-git'
    commit=subprocess.check_output([gate,'verify',tag],text=True).strip()
    os.chdir(ROOT/'git-worktrees'/tag)
-   return cargo('git:'+tag,a.op,a.args,commit)
-  return cargo(a.project,a.op,a.args)
+   return cargo('git:'+tag,a.op,args,commit)
+  return cargo(a.project,a.op,args)
 if __name__=='__main__':raise SystemExit(main())
