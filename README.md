@@ -11,7 +11,7 @@ One approved toolchain, one vendored crates.io source, immutable evidence inputs
 | `toolchains/1.99.0` | Official Linux x86-64 rustc, Cargo, std, rustfmt and Clippy. SHA-256 acquisition receipts in `receipts/`. |
 | `projects/{estate,build}` | Distinct development-source trees staged from the pinned ZIPs; neither is silently combined with the other. |
 | `receipts/REPO-MAP.tsv`, `receipts/project-cards/` | Stable project key, scope, nearest lock, declared workspace and provenance. These are archive snapshots, not live Git clones. |
-| `targets/` | Separate project output trees; generated output is not evidence unless a receipt explicitly binds it. |
+| `targets/` | Disposable per-job output; the driver writes a receipt before closeout removes the job target. See FOD.md. |
 | `staging/` | Installer staging, dummy home, and generated synthetic fixtures. |
 | `AGENTS.md`, `WORK-ORDER.md` | Standing rules and a release/sign-off template. |
 

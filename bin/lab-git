@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Manage isolated local Git checkouts; never discard dirty work or push."""
-import argparse, datetime as dt, fcntl, hashlib, json, os, re, subprocess, sys
+import argparse, contextlib, datetime as dt, fcntl, hashlib, json, os, re, subprocess, sys
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent.parent
 R=ROOT/'receipts'/'git'; W=ROOT/'git-worktrees'; B=ROOT/'git-repos'
@@ -37,7 +37,14 @@ def main():
  for q in (R,W,B):
   if q.is_symlink():raise SystemExit('symlinked Git control directory')
   q.mkdir(exist_ok=True)
- with (R/'git.lock').open('a') as lock:
+ with contextlib.ExitStack() as stack:
+  if a.operation in ('open','close'):
+   jobs=ROOT/'receipts'/'jobs'
+   jobs.mkdir(exist_ok=True)
+   lock=stack.enter_context((jobs/'runner.lock').open('a'))
+   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+   except BlockingIOError:raise SystemExit('Cargo job active; worktree mutation refused')
+  lock=stack.enter_context((R/'git.lock').open('a'))
   fcntl.flock(lock,fcntl.LOCK_EX)
   if a.operation=='status':
    active=[]

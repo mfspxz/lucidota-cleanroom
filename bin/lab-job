@@ -49,7 +49,7 @@ def recover(apply):
    a['output_cleanup']='recovery pending';a['recovered_at']=utc(); save(q,a)
    cleanup(J/i);a['output_cleanup']='removed';save(q,a)
  return int(bool(old or (entries and not apply)))
-def cargo(project,op,args,worktree=None):
+def cargo(project,op,args,worktree=None,smoke=False):
  dirty,unknown=report()
  if dirty or unknown:return recover(False) or 2
  if shutil.disk_usage(ROOT).free < 2*1024**3:raise SystemExit('less than 2 GiB free; job not started')
@@ -64,7 +64,15 @@ def cargo(project,op,args,worktree=None):
  def stop(signum,frame):raise KeyboardInterrupt
  old={s:signal.signal(s,stop) for s in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP)}
  try:
-  if worktree:
+  if smoke:
+   fixture=ROOT/'staging'/'smoke'
+   if fixture.is_symlink() or not (fixture/'Cargo.lock').is_file():raise ValueError('missing reviewed smoke fixture')
+   os.chdir(fixture)
+   cmd=[str(ROOT/'bin/isolate'),str(d/'out'),'/usr/bin/bash','-ec',
+        'test "$(wc -l < /proc/net/route)" -le 1; test ! -e /home/agent; '
+        'if touch .write-probe 2>/dev/null; then exit 3; fi; '
+        'echo "isolation: no external route; host home hidden; source read-only"; cargo test --frozen']
+  elif worktree:
    wd=Path.cwd()
    allowed=ROOT/'git-worktrees'
    if not wd.is_relative_to(allowed):raise ValueError('cwd outside managed Git worktrees')
@@ -114,12 +122,13 @@ def main():
  p=argparse.ArgumentParser();s=p.add_subparsers(dest='mode',required=True)
  for name in ('run','git-run'):
   k=s.add_parser(name);k.add_argument('project');k.add_argument('op');k.add_argument('args',nargs=argparse.REMAINDER)
- s.add_parser('status');k=s.add_parser('recover');k.add_argument('--apply',action='store_true')
+ s.add_parser('smoke');s.add_parser('status');k=s.add_parser('recover');k.add_argument('--apply',action='store_true')
  a=p.parse_args();roots()
  with (R/'runner.lock').open('a') as lock:
   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
   except BlockingIOError:raise SystemExit('lab job active; no second job or recovery permitted')
   if a.mode in ('status','recover'):return recover(getattr(a,'apply',False))
+  if a.mode=='smoke':return cargo('setup-smoke-fixture','test',[],smoke=True)
   vet(a.op,a.args)
   if a.mode=='git-run':
    tag=a.project
