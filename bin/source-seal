@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Read-only verification of the files staged from one archived input."""
+import hashlib,json,sys
+from pathlib import Path
+r=Path(__file__).resolve().parent.parent
+if len(sys.argv)!=2 or sys.argv[1] not in ('estate','build'):raise SystemExit('usage: source-seal estate|build')
+name=sys.argv[1];seal=r/'receipts'/'source-seals'/f'{name}.json';root=r/'projects'/name
+def digest(p):return hashlib.file_digest(p.open('rb'),'sha256').hexdigest()
+wanted=json.loads(seal.read_text());assert not root.is_symlink()
+got={}
+for p in sorted(root.rglob('*')):
+ rel=str(p.relative_to(root))
+ if p.is_symlink() or not (p.is_dir() or p.is_file()):raise SystemExit('unexpected staged material: '+rel)
+ if p.is_file():got[rel]=digest(p)
+expected=wanted['files']
+if got!=expected:
+ diff=sorted(k for k in got.keys()|expected.keys() if got.get(k)!=expected.get(k))
+ raise SystemExit('staged source differs from its archive seal: '+', '.join(diff[:12])+f' ({len(diff)} entries)')
+print(json.dumps({'snapshot':name,'archive_sha256':wanted['archive_sha256'],'staged_seal_sha256':digest(seal),'files_checked':len(got)}))

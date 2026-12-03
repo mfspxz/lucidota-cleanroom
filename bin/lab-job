@@ -88,7 +88,15 @@ def cargo(project,op,args,worktree=None,smoke=False):
      if f.exists() and tomllib.loads(f.read_text())!={'net':{'offline':True}}:raise ValueError('unreviewed Cargo config')
    if env.get('CLEANROOM_REVIEWED')!='yes':raise ValueError('review source/build scripts first; set CLEANROOM_REVIEWED=yes')
    cmd=[str(ROOT/'bin/isolate'),str(d/'out'),str(ROOT/'toolchains/1.99.0/bin/cargo'),op,'--check' if op=='fmt' else '--frozen',*args]
-  else:cmd=[str(ROOT/'bin/project-cargo'),project,op,*args]
+  else:
+   aliases=json.loads((ROOT/'project-aliases.json').read_text())
+   key=aliases.get(project,project)
+   tag=key.partition(':')[0]
+   seal=subprocess.run([str(ROOT/'bin/source-seal'),tag],capture_output=True,text=True)
+   if seal.returncode:raise ValueError(seal.stderr.strip() or 'source seal failed')
+   receipt['input']=json.loads(seal.stdout)
+   save(q,receipt)
+   cmd=[str(ROOT/'bin/project-cargo'),project,op,*args]
   p=subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
   with selectors.DefaultSelector() as reader:
    reader.register(p.stdout,selectors.EVENT_READ)

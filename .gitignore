@@ -22,4 +22,5 @@
 !/bin/verify-vendor
 !/bin/lab-job
 !/bin/lab-git
+!/bin/source-seal
 /target/
