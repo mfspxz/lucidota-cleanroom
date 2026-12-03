@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Deterministic source structure maps using pinned ast-grep; optional offline Relate view."""
+import argparse,collections,hashlib,json,os,re,shutil,subprocess,sys,tempfile
+from pathlib import Path
+R=Path(__file__).resolve().parent.parent
+SG=R/'toolchains/ast-grep/0.51.3/ast-grep'
+REL=R/'toolchains/relate/1.5.0/relate'
+PINS={SG:'9abc33cdb0e75c909bead3cefb94deccb1e4d71751392ff5f5bff7d1d09d6861',
+      REL:'fc4eec69a6bd1d6ece7a08fb058171d932aeee0ab4c53b6b8be194263a59dd1c'}
+ENV={'PATH':'/usr/bin:/bin','HOME':'/nonexistent','LC_ALL':'C.UTF-8','DO_NOT_TRACK':'1','RELATE_TELEMETRY':'0'}
+MAP={'Rust':('function_item','function_signature_item'),'Python':('function_definition',),
+     'JavaScript':('function_declaration','generator_function_declaration','method_definition'),
+     'TypeScript':('function_declaration','generator_function_declaration','method_definition')}
+LANG={'.rs':'Rust','.py':'Python','.js':'JavaScript','.mjs':'JavaScript','.cjs':'JavaScript','.ts':'TypeScript'}
+SKIP={'target','node_modules','vendor','dist','__pycache__','venv','.venv','.git'}
+def sha(p):
+ with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def identity(s):return hashlib.sha256(s.encode()).hexdigest()[:28]
+def process(cmd,cwd=R,timeout=120):
+ return subprocess.run(['/usr/bin/unshare','-Urn','--',*map(str,cmd)],cwd=cwd,env=ENV,capture_output=True,text=True,timeout=timeout)
+def assert_tool(x):
+ if not x.is_file() or sha(x)!=PINS[x]:sys.exit('unavailable or unverified '+x.name)
+def dump(p,x):p.write_text(json.dumps(x,ensure_ascii=False,indent=2,sort_keys=True)+'\n')
+def rules(lang):
+ rr=[]
+ for kind in MAP[lang]:
+  rr.append(f'id: {kind}\nlanguage: {lang}\nrule:\n  kind: {kind}\n  has:\n    field: name\n    pattern: $NAME')
+ if lang in ('JavaScript','TypeScript'):
+  rr.append(f'id: named-arrow\nlanguage: {lang}\nrule:\n  kind: variable_declarator\n  all:\n    - has:\n        field: name\n        pattern: $NAME\n    - has:\n        field: value\n        kind: arrow_function')
+ rr.append(f'id: parse-error\nlanguage: {lang}\nrule:\n  kind: ERROR')
+ return '\n---\n'.join(rr)
+def files(root):
+ for base,dirs,items in os.walk(root,followlinks=False):
+  d=Path(base);dirs[:]=sorted(x for x in dirs if x not in SKIP and not x.startswith('.') and not (d/x).is_symlink())
+  for n in sorted(items):
+   p=d/n
+   if not p.is_symlink() and p.is_file():yield p
+def index(git,include_candidate):
+ assert_tool(SG)
+ if git and not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,48}',git):sys.exit('bad worktree name')
+ roots=[]
+ if git:
+  x=subprocess.run([R/'bin/lab-git','verify',git],capture_output=True,text=True)
+  if x.returncode:sys.exit(x.stderr)
+  roots=[('git-'+git,R/'git-worktrees'/git, x.stdout.strip())]
+ else:
+  for key in ('estate','build'):
+   q=subprocess.check_output([R/'bin/source-seal',key],text=True);r=json.loads(q)
+   roots.append((key,R/'projects'/key,r['staged_seal_sha256']))
+  if include_candidate:
+   loaded=json.loads((R/'receipts'/'handoff'/'intake.json').read_text())['handoff_zip_sha256']
+   for key in ('estate','build'):roots.append(('candidate-'+key,R/'staging/handoff-candidates'/key,'mixed candidate; handoff '+loaded))
+ projects={};file_rows={};defs=[];diag=[];coverage={}
+ for tag,root,origin in roots:
+  if root.is_symlink() or not root.is_dir():sys.exit('source root not available '+tag)
+  roster=list(files(root));by=collections.defaultdict(list)
+  manifests={p.parent:p for p in roster if p.name=='Cargo.toml'}
+  for d,p in sorted(manifests.items()):
+   key=tag+':'+p.relative_to(root).as_posix()
+   projects[key]={'id':identity(key),'key':key,'manifest':p.relative_to(root).as_posix(),'origin':origin,'root':tag}
+  omitted=collections.Counter()
+  for p in roster:
+   if p.suffix not in LANG:
+    if p.suffix in ('.go','.c','.cc','.cpp','.java','.kt','.tsx','.jsx','.sh'):omitted[p.suffix]+=1
+    continue
+   if p.stat().st_size>3_000_000:
+    diag.append({'source':tag,'file':p.relative_to(root).as_posix(),'state':'over 3 MB parser cap'});continue
+   path=p.relative_to(root).as_posix()
+   owner=next((manifests[a] for a in p.parents if a in manifests),None)
+   key=tag+':'+(owner.relative_to(root).as_posix() if owner else '@aux/'+(path.split('/')[0] if '/' in path else 'root'))
+   if key not in projects:projects[key]={'id':identity(key),'key':key,'manifest':None,'origin':origin,'root':tag}
+   fid=identity(tag+':'+path)
+   row={'id':fid,'project_id':projects[key]['id'],'project':key,'source':tag,'path':path,'sha256':sha(p),'language':LANG[p.suffix]}
+   file_rows[(tag,path)]=row;by[row['language']].append(path)
+  for lang,names in sorted(by.items()):
+   for start in range(0,len(names),120):
+    group=names[start:start+120]
+    x=process([SG,'scan','--inline-rules',rules(lang),'--json=stream','--no-ignore','vcs','--',*group],root)
+    if x.returncode not in (0,1) or x.stderr.strip():raise SystemExit('ast-grep failed: '+x.stderr[:2400])
+    for l in x.stdout.splitlines():
+     m=json.loads(l); path=Path(m['file'])
+     if path.is_absolute():path=path.relative_to(root)
+     path=path.as_posix();f=file_rows[(tag,path)]
+     n=m['range']['start']['line']+1; end=m['range']['end']['line']+1
+     if m['ruleId']=='parse-error':
+      diag.append({'source':tag,'file':path,'line':n,'state':'syntax parser error'});continue
+     nm=m.get('metaVariables',{}).get('single',{}).get('NAME',{}).get('text')
+     if not nm:diag.append({'source':tag,'file':path,'line':n,'state':'definition without captured name'});continue
+     defs.append({'id':identity(f['id']+f':{n}:{m["range"]["start"]["column"]}:{nm}'),'file_id':f['id'],'project_id':f['project_id'],'project':f['project'],'path':path,'name':nm,'start':n,'end':end,'kind':m['ruleId'],'language':lang})
+  coverage[tag]={'files_with_supported_extensions':sum(map(len,by.values())),'omitted_language_files':dict(omitted),'identity':origin}
+ defs.sort(key=lambda x:(x['project'],x['path'],x['start'],x['name']))
+ count=collections.Counter(x['project'] for x in defs)
+ idx={'version':1,'coverage':coverage,'diagnostics':diag,'projects':[dict(p,definitions=count[p['key']]) for _,p in sorted(projects.items())],'files':list(file_rows.values()),'symbols':defs}
+ out=R/'indexes';out.mkdir(exist_ok=True)
+ work=Path(tempfile.mkdtemp(prefix='index-',dir=out)); dump(work/'INDEX.json',idx)
+ mp=work/'maps';mp.mkdir()
+ with (work/'MAPS.tsv').open('w') as f:
+  f.write('project\tdefinitions\tmap\n')
+  grouped=collections.defaultdict(list)
+  for s in defs:grouped[s['project']].append(s)
+  for p in idx['projects']:
+   key=p['key']; name=p['id']+'.md'
+   (mp/name).write_text('# '+key+'\n\n'+''.join(f'- {s["name"]} · {s["path"]}:{s["start"]}–{s["end"]} · {s["kind"]}\n' for s in grouped[key]))
+   f.write(f'{key}\t{p["definitions"]}\tmaps/{name}\n')
+ h=sha(work/'INDEX.json')
+ dest=out/h[:20]
+ if dest.exists():shutil.rmtree(work)
+ else:work.rename(dest)
+ pointer=out/('CURRENT' if not git else 'GIT-'+git+'.current')
+ part=pointer.with_suffix(pointer.suffix+'.next');part.write_text(dest.name+'\n');part.replace(pointer)
+ print(json.dumps({'index':dest.name,'sha256':h,'projects':len(projects),'files':len(file_rows),'symbols':len(defs),'parser_findings':len(diag),'coverage':coverage},ensure_ascii=False))
+def current(git=None):
+ if git and not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,48}',git):sys.exit('bad worktree name')
+ p=R/'indexes'/('CURRENT' if not git else 'GIT-'+git+'.current')
+ name=p.read_text().strip()
+ if not re.fullmatch('[0-9a-f]{20}',name):sys.exit('invalid index pointer')
+ d=R/'indexes'/name
+ return d,json.loads((d/'INDEX.json').read_text())
+def brief(key,needle,maxrows,git=None):
+ d,x=current(git)
+ alias=json.loads((R/'project-aliases.json').read_text()); key=alias.get(key,key)
+ project=[p for p in x['projects'] if p['key']==key]
+ if not project:sys.exit('unknown project; see MAPS.tsv')
+ prefix=key.rsplit('/',1)[0]+'/' if key.endswith('/Cargo.toml') else key.removesuffix('Cargo.toml')
+ matches=[s for s in x['symbols'] if (s['project']==key or (prefix and project[0]['manifest'] and s['project'].startswith(prefix))) and (not needle or needle.casefold() in (s['name']+' '+s['path']).casefold())]
+ print('# '+key+'\n\n'+f'{len(matches)} matching definitions. Showing {min(len(matches),maxrows)}. Input: {project[0]["origin"]}.')
+ for s in matches[:maxrows]:print(f'- {s["name"]}: {s["path"]}:{s["start"]}–{s["end"]} ({s["kind"]})')
+def relate_call(db,cypher,params=None,read_only=False):
+ cmd=[REL,'-d',db,'--mode','jsonl']
+ if read_only:cmd+=['--read-only']
+ if params:cmd+=['--fetch-params',f'rows={params}']
+ x=process(cmd+[cypher]); 
+ if x.returncode:raise SystemExit(x.stderr[:2600])
+ return [json.loads(l) for l in x.stdout.splitlines() if l.strip()]
+def graph(git=None):
+ assert_tool(REL);d,x=current(git);db=d/'source-graph.rl'
+ if db.exists():sys.exit('graph already exists for this immutable index; query instead')
+ with tempfile.TemporaryDirectory(prefix='relate-',dir=d) as tmp:
+  t=Path(tmp);part=t/'new.rl';batch=t/'input.json'
+  q=(('Project','projects','CREATE (:Project {id: s.id, name: s.key, origin: s.origin})'),
+     ('File','files','MATCH (p:Project {id:s.project_id}) CREATE (p)-[:CONTAINS]->(:File {id:s.id, path:s.path, sha:s.sha256})'),
+     ('Function','symbols','MATCH (f:File {id:s.file_id}) CREATE (f)-[:DEFINES]->(:Function {id:s.id, name:s.name, line:s.start, end:s.end, kind:s.kind})'))
+  for label,key,cypher in q:
+   # Relate graph is a derived index. Verify declared counts before promotion.
+   v=x[key]
+   for i in range(0,len(v),250):
+    dump(batch,v[i:i+250]);relate_call(part,'UNWIND $rows AS s '+cypher,batch)
+   if label in ('Project','File'):
+    relate_call(part,f'CREATE INDEX {label.lower()}_id IF NOT EXISTS FOR (n:{label}) ON (n.id)')
+  counts={}
+  for label,key,_ in q:
+   row=relate_call(part,f'MATCH (n:{label}) RETURN count(n) AS n')[0]
+   counts[label]=row['n']
+   if counts[label]!=len(x[key]):sys.exit(f'Relate count mismatch {label}')
+  for relation,key in [('CONTAINS','files'),('DEFINES','symbols')]:
+   counts[relation]=relate_call(part,f'MATCH ()-[r:{relation}]->() RETURN count(r) AS n')[0]['n']
+   if counts[relation]!=len(x[key]):sys.exit(f'Relate edge count mismatch {relation}')
+  part.replace(db)
+ dump(d/'RELATE-RECEIPT.json',{'runtime':'1.5.0','database_sha256':sha(db),'index_sha256':sha(d/'INDEX.json'),'counts':counts,'no_external_network':True,'scope':'symbol locations, not source bodies or call graph'})
+ print(json.dumps(counts))
+def sample(symbol,git=None):
+ assert_tool(REL);d,x=current(git)
+ if not re.fullmatch(r'[A-Za-z0-9_]{1,100}',symbol):sys.exit('symbol must be an identifier')
+ with tempfile.TemporaryDirectory(prefix='query-',dir=d) as tmp:
+  p=Path(tmp)/'param.json';dump(p,[symbol])
+  q='UNWIND $rows AS name MATCH (p:Project)-[:CONTAINS]->(f:File)-[:DEFINES]->(n:Function) WHERE n.name = name RETURN p.name AS project,f.path AS path,n.line AS line,n.kind AS kind LIMIT 20'
+  print(json.dumps(relate_call(d/'source-graph.rl',q,p,read_only=True),indent=2))
+p=argparse.ArgumentParser();sp=p.add_subparsers(dest='action',required=True)
+s=sp.add_parser('index');s.add_argument('--git');s.add_argument('--include-candidate',action='store_true')
+s=sp.add_parser('brief');s.add_argument('project');s.add_argument('--contains');s.add_argument('--limit',type=int,choices=range(1,101),default=24)
+s.add_argument('--git')
+s=sp.add_parser('graph');s.add_argument('--git')
+s=sp.add_parser('lookup');s.add_argument('symbol');s.add_argument('--git')
+s=sp.add_parser('intake-git');s.add_argument('name');s.add_argument('--local',required=True);s.add_argument('--ref',required=True);s.add_argument('--graph',action='store_true')
+a=p.parse_args()
+if a.action=='index':index(a.git,a.include_candidate)
+elif a.action=='intake-git':
+ subprocess.run([R/'bin/lab-git','open',a.name,'--local',a.local,'--ref',a.ref],check=True)
+ index(a.name,False)
+ if a.graph:graph(a.name)
+elif a.action=='brief':brief(a.project,a.contains,a.limit,a.git)
+elif a.action=='graph':graph(a.git)
+else:sample(a.symbol,a.git)

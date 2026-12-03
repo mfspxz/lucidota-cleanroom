@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Reproduce the pinned direct dispatcher inputs and retain only an exact match."""
+import argparse,fcntl,hashlib,json,os,re,runpy,shutil,subprocess,sys,uuid
+from pathlib import Path
+r=Path(__file__).resolve().parent.parent
+j=runpy.run_path(str(r/'bin/lab-job'));g=j['cargo'].__globals__
+sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+p=argparse.ArgumentParser();p.add_argument('version');p.add_argument('--expected',required=True);a=p.parse_args()
+if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,64}',a.version) or not re.fullmatch('[0-9a-f]{64}',a.expected):sys.exit('invalid version or digest')
+if os.getenv('CLEANROOM_REVIEWED')!='yes':sys.exit('review the release recipe before running')
+src=r/'staging/handoff/release-bundle'
+m=r/'staging/handoff/release-support/build-manifest.json'
+if sha(m)!='534e5fa759679b0058de7afd50dcf540d052fdfac8fd997a582b4e9b4c025154':sys.exit('unrecognized release input manifest')
+f=json.loads(m.read_text())['files']; expected={v['path']:(v['size'],v['sha256']) for v in f}
+if any(x.is_symlink() for x in src.rglob('*')):sys.exit('unsafe staged release input')
+actual={str(x.relative_to(src)):(x.stat().st_size,sha(x)) for x in src.rglob('*') if x.is_file()}
+if expected!=actual or actual['bin/dispatcher'][1]!=a.expected:sys.exit('release inputs or expected subject digest differ')
+out=r/'release-exports'/a.version
+if out.exists() or out.is_symlink():sys.exit('release version already exists')
+g['roots']();results=[];bytesets=[]
+with (g['R']/'runner.lock').open('a') as lock:
+ try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+ except BlockingIOError:sys.exit('job already active')
+ if any(g['report']()):sys.exit('unreconciled target output; run lab-job status')
+ for name in ('a','longer-build-root-b'):
+  if shutil.disk_usage(r).free<3*1024**3:sys.exit('insufficient free space for release reproduction')
+  i=uuid.uuid4().hex;d=g['J']/i;b=d/'out';d.mkdir();b.mkdir()
+  g['save'](d/'owner.json',{'id':i,'schema':1,'owner':'lab-job'})
+  rec=g['R']/(i+'.json')
+  data={'id':i,'state':'running','exit':None,'operation':'dispatcher-reproduce','version':a.version,'root_label':name,'input_manifest_sha256':sha(m),'started_at':g['utc'](),'output_cleanup':'pending'}
+  g['save'](rec,data)
+  x=None
+  try:
+   target=b/name;shutil.copytree(src,target)
+   cmd=[str(r/'bin/isolate'),str(b),'/usr/bin/env','RUSTC='+str(r/'toolchains/1.99.0/bin/rustc'),'/usr/bin/bash','-ec','mkdir -p "$HOME/.cargo/bin"; ln -s /usr/bin/gcc "$HOME/.cargo/bin/cc"; exec /usr/bin/bash "$1"','release-linker-setup',str(target/'bundle/build.sh')]
+   cmd=['/usr/bin/bash','-c','"$@"; rc=$?; exit "$rc"','release-supervisor',*cmd]
+   x=subprocess.run(cmd,cwd=target,capture_output=True,pass_fds=(lock.fileno(),),timeout=120)
+   log=x.stdout+x.stderr
+   for path in sorted((target/'bundle/logs').glob('*.log')):
+    log+=b'\n'+path.name.encode()+b'\n'+path.read_bytes()
+   g['atomic'](rec.with_suffix('.log'),log[:256*1024])
+   artifact=target/'bundle/out/dispatcher'
+   raw=artifact.read_bytes() if x.returncode==0 and artifact.is_file() else None
+   data.update(exit=x.returncode,binary_sha256=hashlib.sha256(raw).hexdigest() if raw is not None else None,log_sha256=hashlib.sha256(log).hexdigest(),log_bytes=len(log),state='completed' if raw is not None else 'failed')
+   bytesets.append(raw)
+  except subprocess.TimeoutExpired as e:
+   data.update(exit=124,state='failed',obstruction='build exceeded 120 seconds');bytesets.append(None)
+  finally:
+   data.update(finished_at=g['utc']());g['save'](rec,data);g['cleanup'](d)
+   data['output_cleanup']='removed';g['save'](rec,data);results.append(data)
+ equal=len(bytesets)==2 and bytesets[0] is not None and bytesets[0]==bytesets[1]
+ matched=equal and hashlib.sha256(bytesets[0]).hexdigest()==a.expected
+ verdict={'version':a.version,'input_manifest_sha256':sha(m),'expected_binary_sha256':a.expected,'two_builds_equal':equal,'expected_match':matched,'unsigned':True,'external_release_approval':False,'scope':'same host, separate writable roots; supplied prebuilt rlibs/native inputs','runs':results}
+ report=r/'receipts'/'closure'/('release-'+a.version+'.json');g['save'](report,verdict)
+ if matched:
+  out.parent.mkdir(exist_ok=True);tmp=out.with_name(out.name+'.pending');tmp.mkdir()
+  binary=tmp/'dispatcher';g['atomic'](binary,bytesets[0]);binary.chmod(0o755)
+  g['save'](tmp/'provenance.json',verdict)
+  os.replace(tmp,out)
+ print(json.dumps({'version':a.version,'two_builds_equal':equal,'expected_match':matched,'exit_codes':[x['exit'] for x in results],'digests':[x.get('binary_sha256') for x in results],'retained_exact_candidate':matched,'signed':False}))
+ returncode=0 if matched else 1
+raise SystemExit(returncode)

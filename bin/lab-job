@@ -47,9 +47,13 @@ def recover(apply):
   for x in entries:
    i=x['name'];q=R/(i+'.json');a=json.loads(q.read_text())
    # A crash after command completion can leave a real code; do not overwrite it.
-   if a.get('exit') is None:a['state']='interrupted-or-unknown'
+   if a.get('exit') is None:
+    a['state']='interrupted-or-unknown'
+    if 'checklist' in a:a['checklist']['operation']='UNKNOWN'
    a['output_cleanup']='recovery pending';a['recovered_at']=utc(); save(q,a)
-   cleanup(J/i);a['output_cleanup']='removed';save(q,a)
+   cleanup(J/i);a['output_cleanup']='removed'
+   if 'checklist' in a:a['checklist']['cleanup']='DONE'
+   save(q,a)
  return int(bool(old or (entries and not apply)))
 def cargo(project,op,args,worktree=None,smoke=False,lock_fd=None):
  dirty,unknown=report()
@@ -61,6 +65,7 @@ def cargo(project,op,args,worktree=None,smoke=False,lock_fd=None):
  (d/'out').mkdir()
  save(d/'owner.json',{'id':jid,'schema':1,'owner':'lab-job'})
  receipt={'id':jid,'started_at':utc(),'finished_at':None,'project':project,'operation':op,'args':args,'state':'running','exit':None,'output_cleanup':'pending','free_bytes_before':shutil.disk_usage(ROOT).free}
+ receipt['checklist']={'inputs':'OPEN','operation':'OPEN','receipt':'OPEN','cleanup':'OPEN'}
  if worktree:receipt['git_commit']=worktree
  save(q,receipt)
  env=os.environ.copy();env['CLEANROOM_JOB_ID']=jid
@@ -97,6 +102,7 @@ def cargo(project,op,args,worktree=None,smoke=False,lock_fd=None):
    receipt['input']=json.loads(seal.stdout)
    save(q,receipt)
    cmd=[str(ROOT/'bin/project-cargo'),project,op,*args]
+  receipt['checklist']['inputs']='DONE';save(q,receipt)
   # The waiting supervisor inherits the same lock description. A killed
   # receipt writer must not make live child output look abandoned.
   supervisor=['/usr/bin/bash','-c','"$@"; rc=$?; exit "$rc"','lab-job-supervisor',*cmd]
@@ -130,9 +136,12 @@ def cargo(project,op,args,worktree=None,smoke=False,lock_fd=None):
    if len(prefix)+len(tail)<n:log=bytes(prefix)+b'\n[log truncated; entire stream digest recorded]\n'+bytes(tail)
    else:log=bytes(prefix)+bytes(tail)
    atomic(R/(jid+'.log'),log)
+   receipt['checklist']['operation']='DONE' if status==0 else ('BLOCKED' if p is None else 'FAILED')
+   receipt['checklist']['receipt']='DONE'
    receipt.update(state='completed' if status==0 else 'failed',finished_at=utc(),exit=status,output_bytes=n,output_sha256=digest.hexdigest(),logged_bytes=len(log))
    save(q,receipt)
    cleanup(d)
+   receipt['checklist']['cleanup']='DONE'
    receipt.update(output_cleanup='removed',free_bytes_after=shutil.disk_usage(ROOT).free);save(q,receipt)
   finally:
    for s,handler in old.items():signal.signal(s,handler)

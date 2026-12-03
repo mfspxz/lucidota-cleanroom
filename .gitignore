@@ -24,4 +24,12 @@
 !/bin/lab-job
 !/bin/lab-git
 !/bin/source-seal
+!/bin/lab-advisories
+!/bin/lab-release
+!/bin/lab-map
+!/bin/lab-relate-demo
+!/bin/lab-maintain
+!/bin/lab-backup
 /target/
+!/CLEANROOM-MANUAL.md
+!/REVIEW.md

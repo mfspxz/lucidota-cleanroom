@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Read-only hygiene checks, quarantine proposals, and non-promoting updates."""
+import argparse,hashlib,json,os,re,shutil,subprocess,sys,tempfile,tomllib,urllib.request,difflib
+from pathlib import Path
+R=Path(__file__).resolve().parent.parent
+H=R/'receipts/maintenance';H.mkdir(exist_ok=True)
+V=R/'deps/vendor';C=R/'toolchains/1.99.0/bin/cargo'
+def sha(p):
+ with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def write(p,d):
+ t=p.with_suffix('.next');t.write_text(json.dumps(d,indent=2,sort_keys=True)+'\n');t.replace(p)
+def inventory():
+ union=json.loads((R/'receipts/crate-union.json').read_text())
+ expected={f"{x['name']}-{x['version']}":x['sha256'] for x in union}
+ protects=set(expected)
+ for root in ('projects','staging/handoff-candidates','git-worktrees'):
+  for x in (R/root).rglob('Cargo.lock'):
+   j=tomllib.loads(x.read_text())
+   protects.update(f"{p['name']}-{p['version']}" for p in j.get('package',[]) if p.get('source'))
+ actual={p.name for p in V.iterdir()}
+ missing=set(expected)-actual
+ excess=actual-protects
+ unsigned=sorted((actual-set(expected))&protects)
+ report={'installed':len(actual),'expected':len(expected),'missing':sorted(missing),'unreferenced_candidates':sorted(excess),'unsealed_protected_extras':unsigned}
+ write(H/'vendor-inventory.json',report)
+ return expected,report
+def sweep(apply):
+ expected,j=inventory();print(json.dumps(j))
+ if not apply:return int(bool(j['missing'] or j['unsealed_protected_extras']))
+ if j['missing'] or j['unsealed_protected_extras']:sys.exit('incomplete or unsealed protected input; no moves')
+ paths=j['unreferenced_candidates']
+ if not paths:return 0
+ for n in paths:
+  p=V/n; c=p/'.cargo-checksum.json'
+  if p.is_symlink() or not c.is_file() or c.is_symlink():sys.exit('unknown entry; not moved: '+n)
+  m=json.loads(c.read_text())
+  if not re.fullmatch('[0-9a-f]{64}',m.get('package','')):sys.exit('unrecognized candidate: '+n)
+ if os.getenv('CLEANROOM_RETENTION_REVIEWED')!='yes':sys.exit('retained-release/backup review needed before moving anything')
+ shelf=Path(tempfile.mkdtemp(prefix='vendor-',dir=(R/'staging')))
+ write(shelf/'intent.json',{'move_only':True,'from':'deps/vendor','entries':paths})
+ for n in paths:(V/n).rename(shelf/n)
+ print('Moved only reviewed candidates to quarantine; nothing deleted.')
+ return 0
+def draft(project,pkg,ver):
+ if not re.fullmatch('[A-Za-z0-9_-]+',pkg) or not re.fullmatch(r'[0-9][A-Za-z0-9.+-]*',ver):sys.exit('invalid candidate')
+ if not (V/(pkg+'-'+ver)).is_dir():sys.exit('candidate package not in approved local vendor; no online fallback')
+ alias=json.loads((R/'project-aliases.json').read_text());project=alias.get(project,project)
+ m=next((x for x in json.loads((R/'receipts/projects.json').read_text()) if x['snapshot']+':'+x['manifest']==project),None)
+ if m is None:sys.exit('unknown project')
+ tag=m['snapshot']; path=Path(m['manifest']).parent
+ if not (R/'projects'/tag/path/'Cargo.lock').is_file():sys.exit('name the workspace or package that owns the lockfile')
+ subprocess.run([R/'bin/source-seal',tag],check=True,stdout=subprocess.DEVNULL)
+ env={'PATH':f'{C.parent}:/usr/bin:/bin','CARGO_HOME':str(R/'cargo-home'),'HOME':'/nonexistent','LC_ALL':'C.UTF-8'}
+ with tempfile.TemporaryDirectory(prefix='lock-proposal-',dir=R/'staging') as tmp:
+  b=Path(tmp)/tag;shutil.copytree(R/'projects'/tag,b);d=b/path;p=d/'Cargo.lock';old=p.read_text()
+  k=subprocess.run(['/usr/bin/unshare','-Urn','--',C,'update','--offline','-p',pkg,'--precise',ver],cwd=d,env=env,capture_output=True,text=True,timeout=60)
+  if k.returncode:sys.exit(k.stderr)
+  post=subprocess.run(['/usr/bin/unshare','-Urn','--',C,'metadata','--frozen','--format-version','1'],cwd=d,env=env,capture_output=True,text=True,timeout=60)
+  if post.returncode:sys.exit(post.stderr)
+  new=p.read_text()
+  sig=hashlib.sha256((project+'\0'+pkg+'\0'+ver+'\0'+new).encode()).hexdigest()
+  diff=''.join(difflib.unified_diff(old.splitlines(True),new.splitlines(True),'original/Cargo.lock','candidate/Cargo.lock'))
+  (H/(sig[:16]+'.lock.diff')).write_text(diff)
+  write(H/(sig[:16]+'.json'),{'project':project,'package':pkg,'version':ver,'old_sha256':hashlib.sha256(old.encode()).hexdigest(),'candidate_sha256':hashlib.sha256(new.encode()).hexdigest(),'frozen_resolution_verified':True,'changed':old!=new,'promoted':False})
+  print('Verified candidate; original lock is untouched. '+sig[:16])
+def toolchain_plan(version):
+ if version!='stable' and not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',version):sys.exit('choose stable or an exact numeric version')
+ u=f'https://static.rust-lang.org/dist/channel-rust-{version}.toml'
+ with urllib.request.urlopen(u+'.sha256',timeout=25) as x: expected=x.read().decode().split()[0]
+ with urllib.request.urlopen(u,timeout=25) as x: b=x.read(2_000_001)
+ if hashlib.sha256(b).hexdigest()!=expected:sys.exit('official channel manifest digest mismatch')
+ data=tomllib.loads(b.decode())
+ p={'request':version,'date':data.get('date'),'rustc_version':data['pkg']['rustc']['version'],'manifest_sha256':expected,'active_lab_toolchain':'1.99.0','activated':False}
+ write(H/('rust-'+version+'-candidate.json'),p);print(json.dumps(p))
+p=argparse.ArgumentParser();s=p.add_subparsers(dest='op',required=True)
+x=s.add_parser('crates');x.add_argument('--quarantine',action='store_true')
+x=s.add_parser('draft-lock');x.add_argument('project');x.add_argument('package');x.add_argument('version')
+x=s.add_parser('toolchain-plan');x.add_argument('version',default='stable',nargs='?')
+a=p.parse_args()
+if a.op=='crates':raise SystemExit(sweep(a.quarantine))
+if a.op=='draft-lock':draft(a.project,a.package,a.version)
+else:toolchain_plan(a.version)

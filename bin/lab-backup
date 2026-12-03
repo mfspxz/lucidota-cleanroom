@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Create one same-disk lab snapshot and verify it by an independent full extraction."""
+import argparse,fcntl,hashlib,json,os,re,shutil,subprocess,sys,tempfile
+from pathlib import Path
+R=Path(__file__).resolve().parent.parent;TOP=R.parent
+p=argparse.ArgumentParser();p.add_argument('name');a=p.parse_args()
+if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}',a.name):sys.exit('invalid backup name')
+if shutil.disk_usage(TOP).free < 8*1024**3:sys.exit('need 8 GiB free for local snapshot and test restore')
+scope=['.git','.gitignore','.cargo','AGENTS.md','FOD.md','README.md','WORK-ORDER.md','OPEN-ITEMS.md','CLEANROOM-MANUAL.md','env.sh','project-aliases.json','rust-toolchain.toml','bin','projects','deps','toolchains','receipts','indexes','staging/smoke','staging/handoff','staging/handoff-candidates','staging/assemble-handoff-candidates.py','release-exports','git-repos','REVIEW.md']
+scope=[R.name+'/'+x for x in scope if (R/x).exists()]
+scope+=['drive-dec02/estate.zip','drive-dec02/build.zip','handoff-dec02/handoff.zip']
+out=TOP/'lab-backups'
+if out.is_symlink():sys.exit('symlinked backup destination')
+out.mkdir(exist_ok=True);archive=out/(a.name+'.tar.gz');part=archive.with_suffix('.partial');receipt=out/(a.name+'.json')
+if any(p.exists() or p.is_symlink() for p in (archive,part,receipt)):sys.exit('version already in use')
+def sha(p):
+ with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def inventory(base):
+ rows={}
+ def walk(p):
+  if p.is_symlink():
+   target=os.readlink(p)
+   if os.path.isabs(target) or not p.resolve().is_relative_to(base):raise ValueError('non-portable symlink '+str(p.relative_to(base)))
+   rows[str(p.relative_to(base))]=['link',target];return
+  if p.is_dir():
+   for x in sorted(p.iterdir()):walk(x)
+  elif p.is_file():rows[str(p.relative_to(base))]=[p.stat().st_size,sha(p),bool(p.stat().st_mode&0o111)]
+  else:raise ValueError('unsupported file '+str(p.relative_to(base)))
+ for x in scope:walk(base/x)
+ return rows
+with (R/'receipts/jobs/runner.lock').open('a') as lock:
+ try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+ except BlockingIOError:sys.exit('active Cargo job; backup refused')
+ if any((R/'targets/jobs').iterdir()) or any((R/'git-worktrees').iterdir()):sys.exit('close jobs and worktrees first')
+ baseline=inventory(TOP)
+ subprocess.run(['tar','--create','--use-compress-program=gzip -1','--file',part,'-C',TOP,'--',*scope],check=True)
+ with tempfile.TemporaryDirectory(prefix='verified-restore-',dir=out) as tmp:
+  base=Path(tmp)
+  subprocess.run(['tar','--extract','--gzip','--file',part,'-C',base,'--no-same-owner'],check=True)
+  restored=inventory(base)
+  if restored!=baseline:sys.exit('restore content mismatch; partial archive retained for investigation')
+  subprocess.run(['git','-C',base/R.name,'fsck','--strict','--no-reflogs'],check=True)
+  if inventory(TOP)!=baseline:sys.exit('source changed during backup')
+ os.replace(part,archive)
+ digest=sha(archive)
+ data={'name':a.name,'archive_sha256':digest,'compressed_bytes':archive.stat().st_size,'entries_restored_and_verified':len(baseline),'control_git_fsck':'passed','restore_root':'fresh disposable sibling path','scope':scope,'external_copy_or_retention_verified':False}
+ receipt.write_text(json.dumps(data,indent=2)+'\n');print(json.dumps(data))

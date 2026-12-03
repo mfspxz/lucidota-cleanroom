@@ -59,3 +59,17 @@ builds, audits, research, maintenance, failures, and interrupted runs.
   evidence location. When an LLM participates, tell it which checklist it owns
   or updates and who verifies closure. Do not close a job with an unreconciled
   checklist, or call incomplete work complete.
+
+## Maps, maintenance and intact reviews
+
+Start jobs with the smallest sufficient project or function map. Use the
+local index before asking a model to rediscover a tree; never infer an
+actual call from a definition edge. Prefer the smallest complete change.
+Name affected callers/data and deliberate omissions. For a Rust review use
+the sequential [REVIEW.md](REVIEW.md) passes and one receipt set. Do not
+install or load a prompt pack to interpret deterministic results.
+
+For dependency or toolchain maintenance follow the clean-room manual.
+Report findings without changing the pinned input. Draft upgrades in a
+separate candidate, verify and review diffs, then await explicit promotion.
+Quarantine only known unreferenced sources after retention review.

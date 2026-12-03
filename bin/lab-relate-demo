@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Synthetic local Relate demo. No estate data, account, network or publishing."""
+import hashlib,json,subprocess
+from pathlib import Path
+r=Path(__file__).resolve().parent.parent;p=r/'toolchains/relate/1.5.0/relate'
+assert hashlib.sha256(p.read_bytes()).hexdigest()=='fc4eec69a6bd1d6ece7a08fb058171d932aeee0ab4c53b6b8be194263a59dd1c'
+env={'HOME':'/nonexistent','PATH':'/usr/bin:/bin','DO_NOT_TRACK':'1','RELATE_TELEMETRY':'0'}
+create="CREATE (:Person {name:'Baker'})-[:TOLD {minute:5,secret:'piano'}]->(:Person {name:'Drummer'})-[:TOLD {minute:10,secret:'piano'}]->(:Person {name:'Owl'});"
+def check(cutoff,expected):
+ q=create+f" MATCH (:Person {{name:'Baker'}})-[x:TOLD]->()-[y:TOLD]->(:Person {{name:'Owl'}}) WHERE x.secret = y.secret AND x.minute <= y.minute AND y.minute <= {cutoff} RETURN count(y) AS paths;"
+ a=subprocess.run(['/usr/bin/unshare','-Urn','--',str(p),'--mode','jsonl','query'],input=q,capture_output=True,text=True,env=env,check=True)
+ rows=[json.loads(s) for s in a.stdout.splitlines() if s.startswith('{')]
+ actual=rows[-1]['paths'];assert actual==expected,(actual,expected);return actual
+print(json.dumps({'owl_at_0807':check(7,0),'owl_at_0810':check(10,1),'synthetic_only':True}))
