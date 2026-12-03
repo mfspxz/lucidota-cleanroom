@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Manage isolated local Git checkouts; never discard dirty work or push."""
+import argparse, datetime as dt, fcntl, hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+ROOT=Path(__file__).resolve().parent.parent
+R=ROOT/'receipts'/'git'; W=ROOT/'git-worktrees'; B=ROOT/'git-repos'
+def utc():return dt.datetime.now(dt.timezone.utc).isoformat()
+def git(cwd,*args):
+ env={k:v for k,v in os.environ.items() if not k.startswith('GIT_')}
+ env.update(GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',GIT_TERMINAL_PROMPT='0',GIT_ALLOW_PROTOCOL='file')
+ return subprocess.check_output(['git','-c','core.hooksPath=/dev/null','-c','gc.auto=0','-c','credential.helper=','-C',str(cwd),*args],env=env,text=True).strip()
+def local_config(p):
+ for k,v in [('user.name','luciDOTa Cleanroom'),('user.email','lucidota-cleanroom@users.noreply.invalid'),('core.hooksPath','/dev/null'),('gc.auto','0'),('push.default','nothing'),('commit.gpgsign','false'),('maintenance.auto','false')]:
+  git(p,'config','--local',k,v)
+def save(p,j):
+ tmp=p.with_suffix('.next')
+ with tmp.open('w') as f:
+  f.write(json.dumps(j,sort_keys=True,indent=2)+'\n');f.flush();os.fsync(f.fileno())
+ tmp.replace(p)
+ fd=os.open(p.parent,os.O_DIRECTORY)
+ try:os.fsync(fd)
+ finally:os.close(fd)
+def validate(tag):
+ if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,48}',tag):raise SystemExit('invalid worktree name')
+def clean_check(w,branch):
+ if w.is_symlink() or not w.is_dir():raise SystemExit('managed worktree is missing or symlinked')
+ got=Path(git(w,'rev-parse','--show-toplevel'))
+ if got!=w or git(w,'symbolic-ref','HEAD')!=branch:raise SystemExit('worktree identity changed; inspect manually')
+ dirty=git(w,'status','--porcelain=v1','--untracked-files=all','--ignored=matching','--ignore-submodules=none')
+ if dirty:raise SystemExit('REFUSED: worktree has changes, untracked files or ignored material. Nothing removed.\n'+dirty)
+ return git(w,'rev-parse','HEAD')
+def main():
+ p=argparse.ArgumentParser();s=p.add_subparsers(dest='operation',required=True)
+ a=s.add_parser('open');a.add_argument('tag');a.add_argument('--local');a.add_argument('--ref',default='HEAD')
+ for n in ('verify','close'):s.add_parser(n).add_argument('tag')
+ s.add_parser('status');a=p.parse_args()
+ for q in (R,W,B):
+  if q.is_symlink():raise SystemExit('symlinked Git control directory')
+  q.mkdir(exist_ok=True)
+ with (R/'git.lock').open('a') as lock:
+  fcntl.flock(lock,fcntl.LOCK_EX)
+  if a.operation=='status':
+   active=[]
+   for q in sorted(W.iterdir()):
+    marker=R/(q.name+'.json')
+    if not q.is_dir() or q.is_symlink() or not marker.is_file():
+     active.append({'tag':q.name,'state':'unmanaged: do not remove'});continue
+    active.append({'tag':q.name,'status':git(q,'status','--porcelain=v1','--untracked-files=all','--ignored=matching')})
+   print(json.dumps(active,indent=2));return int(bool(active))
+  validate(a.tag);w=W/a.tag; receipt=R/(a.tag+'.json'); branch='refs/heads/lab/'+a.tag
+  if a.operation=='open':
+   if receipt.exists() or w.exists() or w.is_symlink():raise SystemExit('worktree name already used; choose another name')
+   repo=ROOT
+   if a.local:
+    src=Path(a.local).resolve(strict=True)
+    if src==ROOT or src.is_relative_to(W) or not src.is_dir():raise SystemExit('select an existing local repository outside managed worktrees')
+    commit=git(src,'rev-parse','--verify','--end-of-options',a.ref+'^{commit}')
+    # Copy only Git objects; no checkout, imported hooks, hardlinks, or remote setup.
+    repo=B/(hashlib.sha256((str(src)+'\0'+commit).encode()).hexdigest()[:24]+'.git')
+    if not repo.exists():
+     git(B,'clone','--bare','--no-local','--no-hardlinks','--',str(src),str(repo))
+     if 'origin' in git(repo,'remote').splitlines():git(repo,'remote','remove','origin')
+     local_config(repo)
+    git(repo,'cat-file','-e',commit+'^{commit}')
+   else:commit=git(repo,'rev-parse','--verify','--end-of-options',a.ref+'^{commit}')
+   info={'tag':a.tag,'branch':branch,'repository':str(repo.relative_to(ROOT)),'source_commit':commit,'opened_at':utc(),'state':'opening'}
+   save(receipt,info)
+   git(repo,'worktree','add','-b','lab/'+a.tag,'--',str(w),commit)
+   info['state']='open';save(receipt,info);print(w.relative_to(ROOT));return 0
+  info=json.loads(receipt.read_text())
+  if info['tag']!=a.tag or info['branch']!=branch or info['state'] not in ('open','closing'):raise SystemExit('worktree not open')
+  repo=(ROOT/info['repository']).resolve()
+  if repo!=ROOT and not repo.is_relative_to(B):raise SystemExit('invalid repository mapping')
+  head=clean_check(w,branch)
+  if git(repo,'rev-parse',branch)!=head:raise SystemExit('no durable branch for current commit')
+  if a.operation=='verify':print(head);return 0
+  info.update(state='closing',final_commit=head);save(receipt,info)
+  git(repo,'worktree','remove','--',str(w))
+  if w.exists() or git(repo,'rev-parse',branch)!=head:raise SystemExit('close postcondition not established')
+  info.update(state='closed',closed_at=utc());save(receipt,info)
+  print(f'closed {a.tag}; kept lab/{a.tag} at {head}');return 0
+if __name__=='__main__':raise SystemExit(main())

@@ -1,0 +1,25 @@
+# Deny by default. Add approved control files explicitly.
+/*
+!/.gitignore
+!/AGENTS.md
+!/README.md
+!/WORK-ORDER.md
+!/FOD.md
+!/env.sh
+!/project-aliases.json
+!/rust-toolchain.toml
+!/.cargo/
+/.cargo/*
+!/.cargo/config.toml
+!/bin/
+/bin/*
+!/bin/cargo-crates
+!/bin/cleanroom.py
+!/bin/install-toolchain
+!/bin/isolate
+!/bin/project-cargo
+!/bin/verify-setup
+!/bin/verify-vendor
+!/bin/lab-job
+!/bin/lab-git
+/target/

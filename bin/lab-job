@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Own one disposable target per frozen Cargo operation, and close out fail-closed."""
+import argparse, datetime as dt, fcntl, hashlib, json, os, re, shutil, signal, subprocess, sys, uuid
+from pathlib import Path
+
+ROOT=Path(__file__).resolve().parent.parent
+R=ROOT/'receipts'/'jobs'
+J=ROOT/'targets'/'jobs'
+LIMIT=256*1024
+def utc():return dt.datetime.now(dt.timezone.utc).isoformat()
+def atomic(path,data):
+ t=path.with_name(path.name+'.next')
+ with t.open('wb') as f:
+  f.write(data); f.flush();os.fsync(f.fileno())
+ os.replace(t,path)
+ d=os.open(path.parent,os.O_RDONLY)
+ try:os.fsync(d)
+ finally:os.close(d)
+def save(p,data):atomic(p,(json.dumps(data,indent=2,sort_keys=True)+'\n').encode())
+def roots():
+ for p in (ROOT/'targets',J,ROOT/'receipts',R):
+  if p.is_symlink():raise SystemExit(f'refused symlinked control directory: {p.name}')
+  p.mkdir(exist_ok=True)
+def owned(d):
+ if d.is_symlink() or not d.is_dir() or not re.fullmatch(r'[0-9a-f]{32}',d.name):return False
+ try:
+  m=d/'owner.json'; q=R/(d.name+'.json')
+  if m.is_symlink() or q.is_symlink():return False
+  a=json.loads(m.read_text());b=json.loads(q.read_text())
+  return a=={'id':d.name,'schema':1,'owner':'lab-job'} and b['id']==d.name
+ except (OSError,ValueError,KeyError):return False
+def report():
+ result=[{'name':d.name,'managed':owned(d)} for d in sorted(J.iterdir())]
+ old=[d.name for d in sorted((ROOT/'targets').iterdir()) if d.name!='jobs']
+ return result,old
+def cleanup(d):
+ if not owned(d):raise RuntimeError('ownership check failed; output left untouched')
+ shutil.rmtree(d)
+ if d.exists():raise RuntimeError('cleanup incomplete')
+def recover(apply):
+ entries,old=report()
+ print(json.dumps({'remaining_jobs':entries,'unmanaged_target_entries':old,'action':'apply' if apply else 'preview'},indent=2))
+ if apply:
+  if any(not x['managed'] for x in entries):return 2
+  for x in entries:
+   i=x['name'];q=R/(i+'.json');a=json.loads(q.read_text())
+   # A crash after command completion can leave a real code; do not overwrite it.
+   if a.get('exit') is None:a['state']='interrupted-or-unknown'
+   a['output_cleanup']='recovery pending';a['recovered_at']=utc(); save(q,a)
+   cleanup(J/i);a['output_cleanup']='removed';save(q,a)
+ return int(bool(old or (entries and not apply)))
+def cargo(project,op,args,worktree=None):
+ dirty,unknown=report()
+ if dirty or unknown:return recover(False) or 2
+ if shutil.disk_usage(ROOT).free < 2*1024**3:raise SystemExit('less than 2 GiB free; job not started')
+ jid=uuid.uuid4().hex;d=J/jid;q=R/(jid+'.json');d.mkdir(mode=0o700)
+ (d/'out').mkdir()
+ save(d/'owner.json',{'id':jid,'schema':1,'owner':'lab-job'})
+ receipt={'id':jid,'started_at':utc(),'finished_at':None,'project':project,'operation':op,'args':args,'state':'running','exit':None,'output_cleanup':'pending','free_bytes_before':shutil.disk_usage(ROOT).free}
+ if worktree:receipt['git_commit']=worktree
+ save(q,receipt)
+ env=os.environ.copy();env['CLEANROOM_JOB_ID']=jid
+ prefix=bytearray();tail=bytearray();digest=hashlib.sha256();n=0;status=125;p=None
+ def stop(signum,frame):raise KeyboardInterrupt
+ old={s:signal.signal(s,stop) for s in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP)}
+ try:
+  if worktree:
+   wd=Path.cwd()
+   allowed=ROOT/'git-worktrees'
+   if not wd.is_relative_to(allowed):raise ValueError('cwd outside managed Git worktrees')
+   # Only the trusted parent Cargo policy and an inert offline stanza are allowed.
+   import tomllib
+   for path in (wd,*wd.parents):
+    if path==ROOT:break
+    for f in (path/'.cargo/config',path/'.cargo/config.toml'):
+     if f.exists() and tomllib.loads(f.read_text())!={'net':{'offline':True}}:raise ValueError('unreviewed Cargo config')
+   if env.get('CLEANROOM_REVIEWED')!='yes':raise ValueError('review source/build scripts first; set CLEANROOM_REVIEWED=yes')
+   cmd=[str(ROOT/'bin/isolate'),str(d/'out'),str(ROOT/'toolchains/1.99.0/bin/cargo'),op,'--check' if op=='fmt' else '--frozen',*args]
+  else:cmd=[str(ROOT/'bin/project-cargo'),project,op,*args]
+  p=subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
+  for chunk in iter(lambda:p.stdout.read1(65536),b''):
+   n+=len(chunk);digest.update(chunk)
+   need=max(0,3*LIMIT//4-len(prefix));prefix.extend(chunk[:need])
+   tail.extend(chunk[need:]);del tail[:max(0,len(tail)-LIMIT//4)]
+  status=p.wait()
+ except KeyboardInterrupt:
+  status=130
+  if p and p.poll() is None:
+   try:os.killpg(p.pid,signal.SIGTERM);p.wait(timeout=8)
+   except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait()
+   except ProcessLookupError:p.wait()
+ except (OSError,ValueError) as e:
+  print(f'job setup refused: {e}',file=sys.stderr); receipt['error']=str(e)
+ finally:
+  for s in old: signal.signal(s,signal.SIG_IGN)
+  try:
+   if len(prefix)+len(tail)<n:log=bytes(prefix)+b'\n[log truncated; entire stream digest recorded]\n'+bytes(tail)
+   else:log=bytes(prefix)+bytes(tail)
+   atomic(R/(jid+'.log'),log)
+   receipt.update(state='completed' if status==0 else 'failed',finished_at=utc(),exit=status,output_bytes=n,output_sha256=digest.hexdigest(),logged_bytes=len(log))
+   save(q,receipt)
+   cleanup(d)
+   receipt.update(output_cleanup='removed',free_bytes_after=shutil.disk_usage(ROOT).free);save(q,receipt)
+  finally:
+   for s,handler in old.items():signal.signal(s,handler)
+ sys.stdout.buffer.write(log);sys.stdout.buffer.flush()
+ print(f'job {jid} · exit {status} · generated targets removed · receipt saved',file=sys.stderr)
+ return status if status>=0 else 128-status
+def vet(op,args):
+ if op not in ('build','check','clippy','test','doc','fmt'):raise SystemExit('unsupported managed operation')
+ if op=='fmt' and any(a not in ('--all',) for a in args):raise SystemExit('managed fmt is check-only; optional --all')
+ if any(a.split('=')[0] in ('--config','--manifest-path','--target-dir','--build-dir','--frozen','--offline','--locked','--fix') or a.startswith(('-C','-Z','+')) for a in args):raise SystemExit('source, toolchain or output override refused')
+def main():
+ p=argparse.ArgumentParser();s=p.add_subparsers(dest='mode',required=True)
+ for name in ('run','git-run'):
+  k=s.add_parser(name);k.add_argument('project');k.add_argument('op');k.add_argument('args',nargs=argparse.REMAINDER)
+ s.add_parser('status');k=s.add_parser('recover');k.add_argument('--apply',action='store_true')
+ a=p.parse_args();roots()
+ with (R/'runner.lock').open('a') as lock:
+  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+  except BlockingIOError:raise SystemExit('lab job active; no second job or recovery permitted')
+  if a.mode in ('status','recover'):return recover(getattr(a,'apply',False))
+  vet(a.op,a.args)
+  if a.mode=='git-run':
+   tag=a.project
+   if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,48}',tag):raise SystemExit('invalid worktree name')
+   gate=ROOT/'bin/lab-git'
+   commit=subprocess.check_output([gate,'verify',tag],text=True).strip()
+   os.chdir(ROOT/'git-worktrees'/tag)
+   return cargo('git:'+tag,a.op,a.args,commit)
+  return cargo(a.project,a.op,a.args)
+if __name__=='__main__':raise SystemExit(main())

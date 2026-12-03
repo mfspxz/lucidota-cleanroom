@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+r="$(cd "$(dirname "$0")/.." && pwd)"
+target="$(realpath -m -- "$1")"; shift
+case "$target" in "$r/targets/"*) ;; *) echo "target outside the lab" >&2; exit 2;; esac
+case "$PWD" in "$r/"*) ;; *) echo "working directory outside the lab" >&2; exit 2;; esac
+mkdir -p "$target"
+exec /usr/bin/unshare -Urn -- /usr/bin/bwrap \
+ --unshare-pid --unshare-ipc --unshare-uts --die-with-parent --new-session \
+ --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
+ --dir /etc --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
+ --proc /proc --dev /dev --tmpfs /tmp --dir /tmp/home --dir /tmp/cargo-home \
+ --ro-bind "$r" "$r" --bind "$target" "$target" --chdir "$PWD" \
+ --clearenv --setenv HOME /tmp/home --setenv CARGO_HOME /tmp/cargo-home \
+ --setenv PATH "$r/toolchains/1.99.0/bin:/usr/bin:/bin" \
+ --setenv CARGO_TARGET_DIR "$target" --setenv CARGO_BUILD_BUILD_DIR "$target" --setenv CARGO_NET_OFFLINE true \
+ --setenv CC /usr/bin/gcc --setenv AR /usr/bin/ar --setenv CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER /usr/bin/gcc \
+ --setenv CARGO_INCREMENTAL 0 --setenv CARGO_BUILD_JOBS 2 --setenv LC_ALL C.UTF-8 --setenv TZ UTC -- "$@"

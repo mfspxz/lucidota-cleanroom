@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Resolve a recorded project or alias and run the pinned Cargo offline."""
+import hashlib,json,os,re,shutil,sys,tomllib
+from pathlib import Path
+r=Path(__file__).resolve().parent.parent
+if len(sys.argv)<3:sys.exit('usage: project-cargo PROJECT {metadata|tree|check|build|test|clippy|doc|fmt} [Cargo arguments]')
+project,op,*args=sys.argv[1:]
+if op not in ('metadata','tree','check','build','test','clippy','doc','fmt'):sys.exit('unsupported operation')
+if any(x.split('=')[0] in ('--config','--manifest-path','--target-dir','-C','-Z','--frozen','--offline','--locked') for x in args):sys.exit('workspace, offline, toolchain and target override prohibited')
+alias=json.loads((r/'project-aliases.json').read_text())
+project=alias.get(project,project)
+rows=json.loads((r/'receipts/projects.json').read_text())
+match=[p for p in rows if p['snapshot']+':'+p['manifest']==project]
+if len(match)!=1:sys.exit('unknown project; use cargo crates projects')
+m=match[0]; d=(r/m['root']).resolve(); manifest=d/'Cargo.toml'
+if not d.is_relative_to(r/'projects') or hashlib.sha256(manifest.read_bytes()).hexdigest()!=m['manifest_sha256']:sys.exit('mapped manifest changed; re-intake required')
+for p in (d,*d.parents):
+ if p==r:break
+ for f in (p/'.cargo/config',p/'.cargo/config.toml'):
+  if f.exists() and tomllib.loads(f.read_text())!={'net':{'offline':True}}:sys.exit('unreviewed project Cargo config: '+str(f))
+executable=op in ('check','build','test','clippy','doc','fmt')
+job=os.environ.get('CLEANROOM_JOB_ID')
+if executable and not job:
+ os.execv(str(r/'bin/lab-job'),[str(r/'bin/lab-job'),'run',project,op,*args])
+if executable:
+ if not re.fullmatch('[0-9a-f]{32}',job):sys.exit('invalid managed job ID')
+ djob=r/'targets'/'jobs'/job
+ if djob.is_symlink() or (djob/'out').is_symlink() or not (djob/'out').is_dir():sys.exit('missing owned job output')
+ if json.loads((djob/'owner.json').read_text())!={'id':job,'owner':'lab-job','schema':1}:sys.exit('missing job ownership marker')
+ if op=='fmt' and any(a!='--all' for a in args):sys.exit('managed fmt is check-only')
+ if os.environ.get('CLEANROOM_REVIEWED')!='yes' and op!='fmt':sys.exit('review source/build scripts first; set CLEANROOM_REVIEWED=yes')
+ if not all(Path(x).is_file() for x in ('/usr/bin/unshare','/usr/bin/bwrap')):sys.exit('isolation unavailable')
+tool=r/'toolchains/1.99.0/bin'
+if executable:td=djob/'out'
+else:td=r/'targets'/'.metadata-no-build'
+env={'HOME':str(r/'staging/empty-home'),'CARGO_HOME':str(r/'cargo-home'),'PATH':f"{tool}:{r/'bin'}:/usr/bin:/bin",'RUSTC':str(tool/'rustc'),'RUSTDOC':str(tool/'rustdoc'),'CARGO_TARGET_DIR':str(td),'CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'2','CARGO_NET_OFFLINE':'true','LC_ALL':'C.UTF-8','TZ':'UTC'}
+os.chdir(d)
+cmd=[str(tool/'cargo'),op,'--check' if op=='fmt' else '--frozen',*args]
+if executable:cmd=[str(r/'bin/isolate'),str(td),*cmd]
+os.execve(cmd[0],cmd,env)

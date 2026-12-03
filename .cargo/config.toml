@@ -1,0 +1,8 @@
+[source.crates-io]
+replace-with = "estate-vendor"
+
+[source.estate-vendor]
+directory = "deps/vendor"
+
+[net]
+offline = true

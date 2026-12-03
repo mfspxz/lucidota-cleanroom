@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+import json,sys
+from pathlib import Path
+r=Path(__file__).resolve().parent.parent/'receipts'
+a=sys.argv[1:]
+if a[:1]==['crates']:a=a[1:]
+action=a[0] if a else 'status'
+if action=='projects':
+ for p in json.loads((r/'projects.json').read_text()):
+  print(f"{p['snapshot']}:{p['manifest']}\t{p['package'] or '(workspace)'}\t{p['root']}")
+elif action=='path':
+ if len(a)!=2:sys.exit("usage: cargo crates path <alias-or-key>")
+ aliases=json.loads((r.parent/'project-aliases.json').read_text())
+ k=aliases.get(a[1],a[1])
+ for p in json.loads((r/'projects.json').read_text()):
+  if (p['snapshot']+':'+p['manifest'])==k:
+   print(r.parent/p['root'])
+   break
+ else:sys.exit('unknown project')
+elif action=='gaps':
+ print((r/'missing-paths.json').read_text(),end='')
+elif action=='status':
+ u=json.loads((r/'crate-union.json').read_text()); p=r/'vendor-status.json'
+ v=json.loads(p.read_text()) if p.exists() else []
+ blocked=[y for y in v if y['status']=='blocked']
+ print(f'Lock-selected packages: {len(u)}; verified: {len(v)-len(blocked)}; blocked: {len(blocked)}; not processed: {len(u)-len(v)}')
+ for y in blocked:print(y['name'],y['version'],y.get('error',''))
+ sys.exit(int(bool(blocked) or len(v)!=len(u)))
+else:sys.exit('usage: cargo crates [status|projects|gaps|path <alias-or-key>]')

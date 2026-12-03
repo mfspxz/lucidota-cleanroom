@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+r="$PWD"
+source "$r/env.sh"
+mkdir -p "$r/staging/smoke/src" "$r/staging/empty-home"
+cd "$r/staging/smoke"
+v=$(python3 -c 'import json,sys; print([x["version"] for x in json.load(open(sys.argv[1])) if x["name"]=="itoa"][-1])' "$r/receipts/crate-union.json")
+cat > Cargo.toml <<EOF
+[package]
+name = "cleanroom-smoke"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+itoa = "=$v"
+EOF
+cat > src/lib.rs <<'EOF'
+#[test]
+fn shared_dependency_is_usable() {
+    let mut buf=itoa::Buffer::new();
+    assert_eq!(buf.format(42), "42");
+}
+EOF
+{ echo "toolchain: $(cargo -V)"
+  echo "shared dependency: itoa $v"
+  /usr/bin/unshare -Urn -- env -i HOME="$r/staging/empty-home" PATH="$PATH" CARGO_HOME="$CARGO_HOME" LC_ALL=C.UTF-8 cargo generate-lockfile --offline
+  "$r/bin/isolate" "$r/targets/smoke" bash -c '
+    test "$(wc -l < /proc/net/route)" -le 1
+    test ! -e /home/agent
+    if (touch .write-probe) 2>/dev/null; then echo "source unexpectedly writable"; exit 3; fi
+    echo "isolation: no external route; host home hidden; source read-only"
+    cargo test --frozen
+  '
+} 2>&1 | tee "$r/receipts/smoke.log"
+cd "$r"
+python3 - <<'PY'
+import json,subprocess
+from pathlib import Path
+r=Path('.');o=[]
+aliases=json.loads((r/'project-aliases.json').read_text())
+rows=json.loads((r/'receipts/projects.json').read_text())
+scope={p['snapshot']+':'+p['manifest'] for p in rows if p['workspace'] or p['lock_here']}
+reverse={v:k for k,v in aliases.items()}
+for key in sorted(scope|set(reverse)):
+ alias=reverse.get(key,key)
+ try:
+  p=subprocess.run(['bin/project-cargo',alias,'metadata','--format-version','1'],capture_output=True,text=True,timeout=50)
+  log=p.stderr.strip().splitlines()
+  row=dict(project=alias,status='resolved' if p.returncode==0 else 'blocked',exit=p.returncode,errors=log[:27],packages=len(json.loads(p.stdout)['packages']) if p.returncode==0 else None)
+ except subprocess.TimeoutExpired:
+  row=dict(project=alias,status='blocked',exit=None,errors=['60-second metadata cap'],packages=None)
+ o.append(row)
+ print(alias,row['status'],row['packages'] or (row['errors'][0] if row['errors'] else ''),flush=True)
+(r/'receipts/metadata-results.json').write_text(json.dumps(o,indent=2)+'\n')
+PY

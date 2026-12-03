@@ -1,0 +1,7 @@
+{
+  "louisiana": "estate:OPERATION-LOUISIANA/src/Cargo.toml",
+  "lucidota-core": "estate:lucidota-core/Cargo.toml",
+  "estate-registry": "estate:capability-registry/Cargo.toml",
+  "babel": "estate:babel/Cargo.toml",
+  "exact-organelles": "build:exact-build/source/organelles/Cargo.toml"
+}
