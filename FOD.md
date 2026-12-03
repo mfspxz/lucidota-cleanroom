@@ -4,7 +4,7 @@
 
 - Name the approved project, Git commit or input archive, operation and intended output.
 - Run `bin/lab-job status` and `bin/lab-git status`. They report leftovers without deleting them.
-- For a versioned checkout, run `bin/lab-git open NAME --local /path/to/local-repo --ref COMMIT`. It imports local objects into a managed repository, creates a named branch and checks it out under git-worktrees. No credentials, remote fetch, or push. Omit --local to work on the control repository itself. Git-imported projects use the parent Cargo config and the same sealed vendor set; older, missing, or unverified dependencies still block frozen resolution.
+- For a versioned checkout, run `bin/lab-git open NAME --local /path/to/local-repo --ref COMMIT`. It imports local objects into a managed repository, creates a named branch and checks it out under git-worktrees. One managed object store is shared across imported revisions of each source path. No credentials, remote fetch, or push. Omit --local to work on the control repository itself. Git-imported projects use the parent Cargo config and the same sealed vendor set; older, missing, or unverified dependencies still block frozen resolution.
 - The control repository holds operating files and maps, not staged source, dev logs, targets, or toolchain/vendor data. The source snapshots are not Git repositories.
 
 ## During work
@@ -12,7 +12,7 @@
 - A mapped workspace uses `bin/project-cargo PROJECT check|build|test|clippy|doc|fmt`. The facade sends executable operations through a managed job automatically. Fmt is check-only. Use `CLEANROOM_REVIEWED=yes` only after reviewing what may run. Metadata and tree remain read-only inspection commands.
 - A clean committed Git worktree uses `CLEANROOM_REVIEWED=yes bin/lab-job git-run NAME check`. Commit actual work on its named branch before this verification step. A missing lock, unavailable native tool, or unreviewed Cargo config is a blocker.
 - Source is read-only inside the builder. Cargo is frozen, the process has no external network, and home/temp/Cargo home are disposable. Both Cargo's target and intermediate directories are job-owned. No repo-local build output. Cargo's own dry-run clean is only for a specific legacy target, never a broad wipe.
-- Successful and failed jobs save a log (up to 256 KiB plus a truncation marker) and a receipt with the digest of the captured stream. Builds deliberately retain no binary by default. An intended release output requires a separate approved export before cleanup.
+- Successful and failed jobs save a log (up to 256 KiB plus a truncation marker) and a receipt with the digest of the captured stream. New jobs stop at a 128 MiB job-receipt budget rather than silently deleting evidence. A 2 GiB free-space floor is checked before and sampled during a job; it is not a disk quota. Builds deliberately retain no binary by default. An intended release output requires a separate approved export before cleanup.
 
 ## End of work
 

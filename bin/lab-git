@@ -63,12 +63,15 @@ def main():
     if src==ROOT or src.is_relative_to(W) or not src.is_dir():raise SystemExit('select an existing local repository outside managed worktrees')
     commit=git(src,'rev-parse','--verify','--end-of-options',a.ref+'^{commit}')
     # Copy only Git objects; no checkout, imported hooks, hardlinks, or remote setup.
-    repo=B/(hashlib.sha256((str(src)+'\0'+commit).encode()).hexdigest()[:24]+'.git')
+    repo=B/(hashlib.sha256(str(src).encode()).hexdigest()[:24]+'.git')
     if not repo.exists():
      git(B,'clone','--bare','--no-local','--no-hardlinks','--',str(src),str(repo))
      if 'origin' in git(repo,'remote').splitlines():git(repo,'remote','remove','origin')
      local_config(repo)
-    git(repo,'cat-file','-e',commit+'^{commit}')
+    try:git(repo,'cat-file','-e',commit+'^{commit}')
+    except subprocess.CalledProcessError:
+     git(repo,'fetch','--no-tags','--no-auto-maintenance','--no-write-fetch-head','--',str(src),commit)
+    git(repo,'update-ref','refs/lab-inputs/'+commit,commit)
    else:commit=git(repo,'rev-parse','--verify','--end-of-options',a.ref+'^{commit}')
    info={'tag':a.tag,'branch':branch,'repository':str(repo.relative_to(ROOT)),'source_commit':commit,'opened_at':utc(),'state':'opening'}
    save(receipt,info)

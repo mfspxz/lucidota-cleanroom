@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Own one disposable target per frozen Cargo operation, and close out fail-closed."""
-import argparse, datetime as dt, fcntl, hashlib, json, os, re, shutil, signal, subprocess, sys, uuid
+import argparse, datetime as dt, fcntl, hashlib, json, os, re, selectors, shutil, signal, subprocess, sys, uuid
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parent.parent
 R=ROOT/'receipts'/'jobs'
 J=ROOT/'targets'/'jobs'
 LIMIT=256*1024
+RESERVE=2*1024**3
+RECEIPT_BUDGET=128*1024**2
 def utc():return dt.datetime.now(dt.timezone.utc).isoformat()
 def atomic(path,data):
  t=path.with_name(path.name+'.next')
@@ -52,7 +54,9 @@ def recover(apply):
 def cargo(project,op,args,worktree=None,smoke=False):
  dirty,unknown=report()
  if dirty or unknown:return recover(False) or 2
- if shutil.disk_usage(ROOT).free < 2*1024**3:raise SystemExit('less than 2 GiB free; job not started')
+ if shutil.disk_usage(ROOT).free < RESERVE:raise SystemExit('less than 2 GiB free; job not started')
+ logs=sum(x.stat().st_size for x in R.iterdir() if x.is_file() and not x.is_symlink())
+ if logs+LIMIT+4096>RECEIPT_BUDGET:raise SystemExit('job receipt store at 128 MiB budget; archive intentionally before continuing')
  jid=uuid.uuid4().hex;d=J/jid;q=R/(jid+'.json');d.mkdir(mode=0o700)
  (d/'out').mkdir()
  save(d/'owner.json',{'id':jid,'schema':1,'owner':'lab-job'})
@@ -86,10 +90,20 @@ def cargo(project,op,args,worktree=None,smoke=False):
    cmd=[str(ROOT/'bin/isolate'),str(d/'out'),str(ROOT/'toolchains/1.99.0/bin/cargo'),op,'--check' if op=='fmt' else '--frozen',*args]
   else:cmd=[str(ROOT/'bin/project-cargo'),project,op,*args]
   p=subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
-  for chunk in iter(lambda:p.stdout.read1(65536),b''):
-   n+=len(chunk);digest.update(chunk)
-   need=max(0,3*LIMIT//4-len(prefix));prefix.extend(chunk[:need])
-   tail.extend(chunk[need:]);del tail[:max(0,len(tail)-LIMIT//4)]
+  with selectors.DefaultSelector() as reader:
+   reader.register(p.stdout,selectors.EVENT_READ)
+   while True:
+    if shutil.disk_usage(ROOT).free < RESERVE and p.poll() is None:
+     receipt['stop_reason']='sampled free-space floor crossed'
+     os.killpg(p.pid,signal.SIGTERM)
+     try:p.wait(timeout=8)
+     except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait()
+    if not reader.select(timeout=1):continue
+    chunk=p.stdout.read1(65536)
+    if not chunk:break
+    n+=len(chunk);digest.update(chunk)
+    need=max(0,3*LIMIT//4-len(prefix));prefix.extend(chunk[:need])
+    tail.extend(chunk[need:]);del tail[:max(0,len(tail)-LIMIT//4)]
   status=p.wait()
  except KeyboardInterrupt:
   status=130
